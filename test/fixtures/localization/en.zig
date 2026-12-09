@@ -15,3 +15,4 @@ pub const menu = struct {
 pub const Key = "Key";
 pub const Language = "Language";
 pub const localizig = "localizig";
+pub const welcome = "Welcome, {name}! You have {count} new messages.";

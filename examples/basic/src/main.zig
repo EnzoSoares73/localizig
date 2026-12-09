@@ -6,4 +6,5 @@ pub fn main() void {
 
     std.debug.print("{s}\n", .{l.t(.greeting)});
     std.debug.print("{s}\n", .{l.in(.@"pt-BR").t(i18n.keys.home.title)});
+    std.debug.print("{f}\n", .{l.fmt(.welcome, .{ .name = "Ana", .count = 3 })});
 }

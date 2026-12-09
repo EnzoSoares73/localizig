@@ -24,3 +24,11 @@ test "keys namespace mirrors the translation files" {
 test "parseLanguage finds generated languages" {
     try std.testing.expectEqual(.@"pt-BR", i18n.Translator.parseLanguage("pt_BR.UTF-8"));
 }
+
+test "generated translator interpolates placeholders" {
+    const l: i18n.Translator = .{ .language = .@"pt-BR" };
+    var buffer: [128]u8 = undefined;
+    const text = try std.fmt.bufPrint(&buffer, "{f}", .{l.fmt(.welcome, .{ .name = "Ana", .count = 2 })});
+
+    try expectEqualStrings("Bem-vindo, Ana! Você tem 2 novas mensagens.", text);
+}

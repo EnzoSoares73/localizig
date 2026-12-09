@@ -89,6 +89,31 @@ pub fn main() void {
 `in` returns a copy of the translator that uses another language.
 The translator is two words, never allocates and needs no `deinit`.
 
+### Interpolation
+
+A `{name}` in a translation is a placeholder, where `name` is an identifier (letters, digits and `_`, not starting with a digit). Any other brace is literal text.
+
+```zig
+pub const welcome = "Welcome, {name}! You have {count} new messages.";
+```
+
+`fmt` returns a value that writes the translation with the placeholders filled in. Print it with `{f}`:
+
+```zig
+std.debug.print("{f}\n", .{l.fmt(.welcome, .{ .name = "Ana", .count = 3 })});
+
+const text = try std.fmt.allocPrint(gpa, "{f}", .{l.fmt(.welcome, .{ .name = "Ana", .count = 3 })});
+defer gpa.free(text);
+```
+
+The arguments are checked at compile time against the placeholders the key uses in every language: a missing argument or one no language uses is a compile error.
+Strings are written as text, numbers in decimal, enums by tag name, and values with a `format` method through it.
+`t` returns the translation with its placeholders unchanged.
+
+`zig build maketranslations` warns when a translation does not use a placeholder that another language uses for the same key.
+
+### Choosing a language
+
 To pick a language from the environment or an `Accept-Language` header, use `parseLanguage`.
 It ignores case, treats `_` as `-`, strips POSIX suffixes such as `.UTF-8`, and falls back to the primary subtag, so `pt` and `pt-PT` match `pt-BR`:
 

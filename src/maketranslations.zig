@@ -1,6 +1,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Ast = std.zig.Ast;
+const placeholder = @import("placeholder.zig");
 const Io = std.Io;
 
 pub const Source = struct {
@@ -335,6 +336,34 @@ const Generator = struct {
         }
     }
 
+    /// Warns about translations that do not use a placeholder another language uses,
+    /// which usually means a typo or a forgotten placeholder.
+    fn checkPlaceholders(g: *Generator, sources: []const Source, roots: []const *Scope, keys: []const Key) Allocator.Error!void {
+        const Used = struct { name: []const u8, path: []const u8 };
+        for (keys) |key| {
+            var used: std.ArrayList(Used) = .empty;
+            for (sources, roots) |source, root| {
+                const text = lookup(root, key.segments) orelse continue;
+                var i: usize = 0;
+                while (placeholder.next(text, i)) |p| : (i = p.end) {
+                    for (used.items) |u| {
+                        if (std.mem.eql(u8, u.name, p.name)) break;
+                    } else try used.append(g.arena, .{ .name = p.name, .path = source.path });
+                }
+            }
+            if (used.items.len == 0) continue;
+
+            for (sources, roots) |source, root| {
+                const entry = lookupEntry(root, key.segments) orelse continue;
+                const text = entry.kind.value orelse continue;
+                for (used.items) |u| {
+                    if (placeholder.contains(text, u.name)) continue;
+                    try g.report(.warning, source.path, entry.line, entry.column, "'{s}' does not use placeholder '{{{s}}}' used in {s}", .{ key.name, u.name, u.path });
+                }
+            }
+        }
+    }
+
     fn render(g: *Generator, sources: []const Source, roots: []const *Scope, keys: []const Key) Allocator.Error![]const u8 {
         var out: std.ArrayList(u8) = .empty;
         try out.appendSlice(g.arena, "const localizig = @import(\"localizig\");\n\npub const Language = enum {\n");
@@ -493,11 +522,17 @@ fn create(arena: Allocator, comptime T: type) Allocator.Error!*T {
 }
 
 fn lookup(root: *const Scope, segments: []const []const u8) ?[]const u8 {
+    const entry = lookupEntry(root, segments) orelse return null;
+    return entry.kind.value;
+}
+
+/// Returns the entry of the value at `segments`, or null if it is missing or a namespace.
+fn lookupEntry(root: *const Scope, segments: []const []const u8) ?Entry {
     var scope = root;
     for (segments, 0..) |segment, index| {
         const entry = scope.entries.get(segment) orelse return null;
         switch (entry.kind) {
-            .value => |value| return if (index == segments.len - 1) value else null,
+            .value => return if (index == segments.len - 1) entry else null,
             .scope => |child| scope = child,
         }
     }
@@ -556,6 +591,7 @@ fn generateInner(g: *Generator, sources: []const Source, updates: []?[:0]const u
     var keys: std.ArrayList(Key) = .empty;
     try g.collectKeys(&shape, "", &.{}, &keys);
 
+    try g.checkPlaceholders(sources, roots, keys.items);
     const output = try g.render(sources, roots, keys.items);
 
     for (sources, roots, updates) |*source, root, *update| {
@@ -936,6 +972,21 @@ test "keys without any translation produce a warning" {
     try testing.expect(result.output != null);
     try testing.expectEqual(1, result.diagnostics.len);
     try expectDiagnostic(result, .warning, "en.zig", 2, "'b' has no translation in any language");
+}
+
+test "placeholders missing from a language produce a warning" {
+    var result = try expectGenerate(&.{
+        .{ .language = "en", .path = "en.zig", .text = "pub const welcome = \"Hi {name}, {count} new\";\npub const plain = \"{} {1}\";\n" },
+        .{ .language = "es", .path = "es.zig", .text = "pub const welcome = \"Hola {nombre}, {count} {count}\";\npub const plain = \"x\";\n" },
+        .{ .language = "fr", .path = "fr.zig", .text = "pub const welcome = null;\npub const plain = null;\n" },
+    });
+    defer result.deinit();
+
+    try testing.expect(!result.hasErrors());
+    try testing.expect(result.output != null);
+    try testing.expectEqual(2, result.diagnostics.len);
+    try expectDiagnostic(result, .warning, "en.zig", 1, "'welcome' does not use placeholder '{nombre}' used in es.zig");
+    try expectDiagnostic(result, .warning, "es.zig", 1, "'welcome' does not use placeholder '{name}' used in en.zig");
 }
 
 test "value and namespace conflicts are errors" {

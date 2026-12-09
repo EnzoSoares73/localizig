@@ -1,6 +1,6 @@
 .{
     .name = .localizig,
-    .version = "0.0.0",
+    .version = "0.0.1",
     .fingerprint = 0x800b5d8f6814747,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{},

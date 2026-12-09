@@ -1,10 +1,9 @@
 const std = @import("std");
-const translations = @import("translations.zig");
+const i18n = @import("i18n");
 
-pub fn main(init: std.process.Init) !void {
-    var l = translations.Translator.initStatic(init.gpa, .en, &translations.table);
-    defer l.deinit();
+pub fn main() void {
+    const l: i18n.Translator = .{ .language = .en };
 
-    std.debug.print("{s}\n", .{l.t(.greeting, .{})});
-    std.debug.print("{s}\n", .{l.t(.@"home.title", .{ .language = .@"pt-BR" })});
+    std.debug.print("{s}\n", .{l.t(.greeting)});
+    std.debug.print("{s}\n", .{l.in(.@"pt-BR").t(i18n.keys.home.title)});
 }

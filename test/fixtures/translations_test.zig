@@ -1,11 +1,26 @@
 const std = @import("std");
-const translations = @import("translations");
+const i18n = @import("translations");
 
-test "generated translations work with Localizig" {
-    var l = translations.Translator.initStatic(std.testing.allocator, .en, &translations.table);
-    defer l.deinit();
+const expectEqualStrings = std.testing.expectEqualStrings;
 
-    try std.testing.expectEqualStrings("Hello", l.t(.greeting, .{}));
-    try std.testing.expectEqualStrings("Início", l.t(.@"home.title", .{ .language = .@"pt-BR" }));
-    try std.testing.expectEqualStrings("farewell", l.t(.farewell, .{ .language = .@"pt-BR" }));
+test "generated translator translates keys" {
+    const l: i18n.Translator = .{ .language = .en };
+
+    try expectEqualStrings("Hello", l.t(.greeting));
+    try expectEqualStrings("Início", l.in(.@"pt-BR").t(.@"home.title"));
+    try expectEqualStrings("farewell", l.in(.@"pt-BR").t(.farewell));
+}
+
+test "keys namespace mirrors the translation files" {
+    const l: i18n.Translator = .{ .language = .en };
+
+    try expectEqualStrings("Home", l.t(i18n.keys.home.title));
+    try expectEqualStrings("Save", l.t(i18n.keys.menu.file.save));
+    try expectEqualStrings("Key", l.t(i18n.keys.Key));
+    try expectEqualStrings("Language", l.t(i18n.keys.Language));
+    try expectEqualStrings("localizig", l.t(i18n.keys.localizig));
+}
+
+test "parseLanguage finds generated languages" {
+    try std.testing.expectEqual(.@"pt-BR", i18n.Translator.parseLanguage("pt_BR.UTF-8"));
 }

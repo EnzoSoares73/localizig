@@ -345,7 +345,9 @@ const Generator = struct {
         for (keys) |key| {
             try out.print(g.arena, "    {f},\n", .{std.zig.fmtId(key.name)});
         }
-        try out.appendSlice(g.arena, "};\n\npub const Translator = localizig.Localizig(Language, Key);\n\npub const table: Translator.Table = .init(.{\n");
+        try out.appendSlice(g.arena, "};\n\n/// Every key as a nested declaration, e.g. `keys.home.title`.\npub const keys = struct {\n");
+        try g.renderKeys(&out, keys, 0);
+        try out.appendSlice(g.arena, "};\n\npub const Translator = localizig.Translator(Language, Key, &table);\n\npub const table: localizig.Table(Language, Key) = .init(.{\n");
         for (sources, roots) |source, root| {
             try out.print(g.arena, "    .{f} = .init(.{{\n", .{std.zig.fmtId(source.language)});
             for (keys) |key| {
@@ -358,8 +360,29 @@ const Generator = struct {
             }
             try out.appendSlice(g.arena, "    }),\n");
         }
-        try out.appendSlice(g.arena, "});\n");
+        try out.appendSlice(g.arena, "});\n\n// Keys cannot contain '.', so this name never collides with a declaration in `keys`.\nconst @\"localizig.Key\" = Key;\n");
         return out.items;
+    }
+
+    fn renderKeys(g: *Generator, out: *std.ArrayList(u8), keys: []const Key, depth: usize) Allocator.Error!void {
+        var i: usize = 0;
+        while (i < keys.len) {
+            const name = keys[i].segments[depth];
+            try out.appendNTimes(g.arena, ' ', (depth + 1) * 4);
+            if (keys[i].segments.len == depth + 1) {
+                try out.print(g.arena, "pub const {f}: @\"localizig.Key\" = .{f};\n", .{ std.zig.fmtId(name), std.zig.fmtId(keys[i].name) });
+                i += 1;
+                continue;
+            }
+            var end = i + 1;
+            while (end < keys.len and keys[end].segments.len > depth + 1 and
+                std.mem.eql(u8, keys[end].segments[depth], name)) end += 1;
+            try out.print(g.arena, "pub const {f} = struct {{\n", .{std.zig.fmtId(name)});
+            try g.renderKeys(out, keys[i..end], depth + 1);
+            try out.appendNTimes(g.arena, ' ', (depth + 1) * 4);
+            try out.appendSlice(g.arena, "};\n");
+            i = end;
+        }
     }
 
     fn collectInsertions(
@@ -592,110 +615,112 @@ pub fn load(gpa: Allocator, io: Io, dir: Io.Dir, dir_path: []const u8) !Loaded {
 }
 
 const usage =
-    \\usage: maketranslations [--check] <localization-dir> <output-file>
+    \\usage: maketranslations [--check] <localization-dir>
+    \\       maketranslations --output <file> <localization-dir>
     \\
-    \\  --check  report missing keys and stale output without writing anything
+    \\  Adds every key missing from a file as `null`.
+    \\
+    \\  --check          report files with missing keys without writing anything
+    \\  --output <file>  write the generated Zig module to <file> (used by the build system)
     \\
 ;
+
+const Mode = union(enum) {
+    fill,
+    check,
+    output: []const u8,
+};
+
+fn usageError() noreturn {
+    std.debug.print("{s}", .{usage});
+    std.process.exit(2);
+}
 
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const gpa = init.gpa;
     const args = try init.minimal.args.toSlice(init.arena.allocator());
 
-    var check = false;
-    var positional: [2][]const u8 = undefined;
-    var positional_count: usize = 0;
-    for (args[1..]) |arg| {
+    var mode: Mode = .fill;
+    var dir_path: ?[]const u8 = null;
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
         if (std.mem.eql(u8, arg, "--check")) {
-            check = true;
+            if (mode != .fill) usageError();
+            mode = .check;
+        } else if (std.mem.eql(u8, arg, "--output")) {
+            if (mode != .fill or i + 1 == args.len) usageError();
+            i += 1;
+            mode = .{ .output = args[i] };
         } else if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
             std.debug.print("{s}", .{usage});
             return;
-        } else if (positional_count < positional.len) {
-            positional[positional_count] = arg;
-            positional_count += 1;
+        } else if (dir_path == null) {
+            dir_path = arg;
         } else {
-            std.debug.print("{s}", .{usage});
-            std.process.exit(2);
+            usageError();
         }
     }
-    if (positional_count != positional.len) {
-        std.debug.print("{s}", .{usage});
-        std.process.exit(2);
-    }
-    const dir_path = positional[0];
-    const output_path = positional[1];
+    const dir = dir_path orelse usageError();
 
     const cwd = Io.Dir.cwd();
-    var dir = cwd.openDir(io, dir_path, .{ .iterate = true }) catch |err| {
-        std.debug.print("error: cannot open '{s}': {t}\n", .{ dir_path, err });
+    var source_dir = cwd.openDir(io, dir, .{ .iterate = true }) catch |err| {
+        std.debug.print("error: cannot open '{s}': {t}\n", .{ dir, err });
         std.process.exit(1);
     };
-    defer dir.close(io);
+    defer source_dir.close(io);
 
-    var loaded = try load(gpa, io, dir, dir_path);
+    var loaded = try load(gpa, io, source_dir, dir);
     defer loaded.deinit();
 
     var result = try generate(gpa, loaded.sources);
     defer result.deinit();
 
     for (result.diagnostics) |diagnostic| {
+        // The build system runs --output on every change; only errors are worth its output.
+        if (mode == .output and diagnostic.severity != .@"error") continue;
         if (diagnostic.line == 0) {
-            std.debug.print("{s}: {t}: {s}\n", .{ if (diagnostic.path.len > 0) diagnostic.path else dir_path, diagnostic.severity, diagnostic.message });
+            std.debug.print("{s}: {t}: {s}\n", .{ if (diagnostic.path.len > 0) diagnostic.path else dir, diagnostic.severity, diagnostic.message });
         } else {
             std.debug.print("{s}:{d}:{d}: {t}: {s}\n", .{ diagnostic.path, diagnostic.line, diagnostic.column, diagnostic.severity, diagnostic.message });
         }
     }
     if (result.hasErrors()) std.process.exit(1);
 
-    const current = cwd.readFileAlloc(io, output_path, gpa, .unlimited) catch |err| switch (err) {
-        error.FileNotFound => null,
-        else => return err,
-    };
-    defer if (current) |bytes| gpa.free(bytes);
-    const output = if (current != null and std.mem.eql(u8, detectNewline(current.?), "\r\n"))
-        try std.mem.replaceOwned(u8, init.arena.allocator(), result.output.?, "\n", "\r\n")
-    else
-        result.output.?;
-    const output_changed = if (current) |bytes| !std.mem.eql(u8, bytes, output) else true;
-
-    if (check) {
-        var stale = output_changed;
-        for (loaded.sources, result.updates) |source, update| {
-            if (update != null) {
-                std.debug.print("{s}: missing keys\n", .{source.path});
-                stale = true;
-            }
-        }
-        if (output_changed) std.debug.print("{s}: out of date\n", .{output_path});
-        if (stale) {
-            std.debug.print("run maketranslations to update\n", .{});
-            std.process.exit(1);
-        }
-    }
-
     var stdout_buffer: [1024]u8 = undefined;
     var stdout_writer = Io.File.stdout().writerStreaming(io, &stdout_buffer);
     const stdout = &stdout_writer.interface;
 
-    if (check) {
-        try stdout.writeAll("translations are up to date\n");
-        try stdout.flush();
-        return;
-    }
-
-    for (loaded.sources, result.updates) |source, update| {
-        const text = update orelse continue;
-        try cwd.writeFile(io, .{ .sub_path = source.path, .data = text });
-        try stdout.print("added missing keys to {s}\n", .{source.path});
-    }
-    if (output_changed) {
-        if (std.fs.path.dirname(output_path)) |parent| try cwd.createDirPath(io, parent);
-        try cwd.writeFile(io, .{ .sub_path = output_path, .data = output });
-        try stdout.print("wrote {s}\n", .{output_path});
-    } else {
-        try stdout.print("{s} is up to date\n", .{output_path});
+    switch (mode) {
+        .output => |output_path| {
+            if (std.fs.path.dirname(output_path)) |parent| try cwd.createDirPath(io, parent);
+            try cwd.writeFile(io, .{ .sub_path = output_path, .data = result.output.? });
+        },
+        .check => {
+            var missing = false;
+            for (loaded.sources, result.updates) |source, update| {
+                if (update != null) {
+                    std.debug.print("{s}: missing keys\n", .{source.path});
+                    missing = true;
+                }
+            }
+            if (missing) {
+                std.debug.print("run maketranslations to add them\n", .{});
+                std.process.exit(1);
+            }
+            try stdout.writeAll("translations are up to date\n");
+        },
+        .fill => {
+            var changed = false;
+            for (loaded.sources, result.updates) |source, update| {
+                const text = update orelse continue;
+                try cwd.writeFile(io, .{ .sub_path = source.path, .data = text });
+                try stdout.print("added missing keys to {s}\n", .{source.path});
+                changed = true;
+            }
+            if (!changed) try stdout.writeAll("translations are up to date\n");
+        },
     }
     try stdout.flush();
 }
@@ -753,9 +778,17 @@ test "generates languages, keys and table from all files" {
         \\    @"home.title",
         \\};
         \\
-        \\pub const Translator = localizig.Localizig(Language, Key);
+        \\/// Every key as a nested declaration, e.g. `keys.home.title`.
+        \\pub const keys = struct {
+        \\    pub const greeting: @"localizig.Key" = .greeting;
+        \\    pub const home = struct {
+        \\        pub const title: @"localizig.Key" = .@"home.title";
+        \\    };
+        \\};
         \\
-        \\pub const table: Translator.Table = .init(.{
+        \\pub const Translator = localizig.Translator(Language, Key, &table);
+        \\
+        \\pub const table: localizig.Table(Language, Key) = .init(.{
         \\    .en = .init(.{
         \\        .greeting = "Hello",
         \\        .@"home.title" = "Home",
@@ -765,6 +798,9 @@ test "generates languages, keys and table from all files" {
         \\        .@"home.title" = "Início",
         \\    }),
         \\});
+        \\
+        \\// Keys cannot contain '.', so this name never collides with a declaration in `keys`.
+        \\const @"localizig.Key" = Key;
         \\
     , result.output.?);
     try testing.expectEqual(null, result.updates[0]);

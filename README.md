@@ -8,17 +8,19 @@ This library provides a simple and efficient way to localize your Zig applicatio
 zig fetch --save git+https://github.com/EnzoSoares73/localizig
 ```
 
-Then in your `build.zig`:
+Then in your `build.zig`, generate the translations module and import it:
 
 ```zig
-const localizig_dep = b.dependency("localizig", .{ 
-        .target = target, 
-        .optimize = optimize 
-});
+const std = @import("std");
+const localizig = @import("localizig");
 
-_ = localizig.addMakeTranslations(b, .{});
+pub fn build(b: *std.Build) void {
+    // ...
+    exe.root_module.addImport("i18n", localizig.addTranslations(b, .{}));
 }
 ```
+
+The module is generated from your translation files during the build and regenerated whenever one of them changes, so there is nothing to commit.
 
 ## Translation files
 
@@ -44,31 +46,28 @@ pub const home = struct {
 Nested structs become dotted keys, so the example above defines `greeting`, `farewell` and `home.title`.
 `null` marks a key that has not been translated yet; `t` falls back to the key name for it.
 
-## Generating translations
+Each key is available both as an enum value (`.greeting`, `.@"home.title"`) and as a nested declaration in `keys` (`i18n.keys.home.title`).
+
+## Adding missing keys
 
 ```sh
 zig build maketranslations
 ```
 
-This reads every file in `localization/` and:
+This adds every key that exists in some file but is missing from another as `null`, so translators can find what is left to do. The keys are the union of all files.
 
-- writes `src/translations.zig` with the `Language` and `Key` enums, a `Translator` type and a `table` with every translation;
-- adds every key that exists in some file but is missing from another as `null`, so translators can find what is left to do.
-
-The keys are the union of all files. Commit `src/translations.zig` together with the translation files.
-
-To verify in CI that everything is up to date without writing files, pass the `--check` flag. It lists files with missing keys or an outdated output and exits with code 1:
+To verify in CI that no file is missing keys, without writing anything, pass the `--check` flag. It lists the files with missing keys and exits with code 1:
 
 ```sh
 zig build maketranslations -- --check
 ```
 
-The paths can be changed through `addMakeTranslations` options:
+The directory and step name can be changed through `addTranslations` options:
 
 ```zig
-_ = localizig.addMakeTranslations(b, .{
+const i18n = localizig.addTranslations(b, .{
     .source_dir = "i18n",
-    .output = "src/generated/i18n.zig",
+    .step_name = "i18n", // or null to not add the step
 });
 ```
 
@@ -76,17 +75,38 @@ _ = localizig.addMakeTranslations(b, .{
 
 ```zig
 const std = @import("std");
-const translations = @import("translations.zig");
+const i18n = @import("i18n");
 
-pub fn main(init: std.process.Init) !void {
-    var l = translations.Translator.initStatic(init.gpa, .en, &translations.table);
-    defer l.deinit();
+pub fn main() void {
+    const l: i18n.Translator = .{ .language = .en };
 
-    std.debug.print("{s}\n", .{l.t(.greeting, .{})});
-    std.debug.print("{s}\n", .{l.t(.@"home.title", .{ .language = .@"pt-BR" })});
+    std.debug.print("{s}\n", .{l.t(.greeting)});
+    std.debug.print("{s}\n", .{l.in(.@"pt-BR").t(i18n.keys.home.title)});
 }
 ```
 
-Translations can also be added or overridden at runtime with `put`, which copies the value and takes precedence over the generated table.
+`t` returns the translation in the translator's language, or the key name if there is none. `get` returns `null` instead.
+`in` returns a copy of the translator that uses another language.
+The translator is two words, never allocates and needs no `deinit`.
+
+To pick a language from the environment or an `Accept-Language` header, use `parseLanguage`.
+It ignores case, treats `_` as `-`, strips POSIX suffixes such as `.UTF-8`, and falls back to the primary subtag, so `pt` and `pt-PT` match `pt-BR`:
+
+```zig
+const language = i18n.Translator.parseLanguage("pt_BR.UTF-8") orelse .en;
+```
+
+### Runtime overrides
+
+To override strings at runtime (for example from a file or a server), build an overlay table and point the translator at it.
+Non-null entries in the overlay take precedence over the generated table; `null` entries fall through to it.
+The overlay and its strings are owned by you and must outlive the translator. Changes to the overlay are seen immediately.
+
+```zig
+var overlay = i18n.Translator.empty_table;
+overlay.getPtr(.en).set(.greeting, "Hi");
+
+const l: i18n.Translator = .{ .language = .en, .overlay = &overlay };
+```
 
 A complete project is available in [`examples/basic`](examples/basic).

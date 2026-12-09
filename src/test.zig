@@ -1,4 +1,4 @@
 test {
-    _ = @import("Localizig.zig");
+    _ = @import("localizig.zig");
     _ = @import("maketranslations.zig");
 }

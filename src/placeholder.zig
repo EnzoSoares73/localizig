@@ -1,17 +1,11 @@
-//! Placeholders are `{name}` where `name` is an identifier (`[A-Za-z_][A-Za-z0-9_]*`).
-//! Any other brace is literal text. Shared by the translator and the generator.
-
 const std = @import("std");
 
 pub const Placeholder = struct {
-    /// Index of the opening brace.
     start: usize,
-    /// Index one past the closing brace.
     end: usize,
     name: []const u8,
 };
 
-/// Returns the first placeholder at or after `index`, or null if there is none.
 pub fn next(text: []const u8, index: usize) ?Placeholder {
     var i = index;
     while (std.mem.indexOfScalarPos(u8, text, i, '{')) |open| {
@@ -32,7 +26,6 @@ pub fn isIdentifier(name: []const u8) bool {
     return true;
 }
 
-/// Returns true if `text` contains the placeholder `name`.
 pub fn contains(text: []const u8, name: []const u8) bool {
     var i: usize = 0;
     while (next(text, i)) |p| : (i = p.end) {

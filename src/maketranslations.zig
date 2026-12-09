@@ -2,6 +2,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Ast = std.zig.Ast;
 const placeholder = @import("placeholder.zig");
+const plural = @import("plural.zig");
 const Io = std.Io;
 
 pub const Source = struct {
@@ -39,13 +40,31 @@ pub const Result = struct {
     }
 };
 
+const Message = struct {
+    forms: std.EnumArray(plural.Category, ?[]const u8),
+    plural: bool,
+
+    fn text(value: []const u8) Message {
+        var forms: std.EnumArray(plural.Category, ?[]const u8) = .initFill(null);
+        forms.set(.other, value);
+        return .{ .forms = forms, .plural = false };
+    }
+
+    fn usesPlaceholder(message: Message, name: []const u8) bool {
+        for (message.forms.values) |form| {
+            if (placeholder.contains(form orelse continue, name)) return true;
+        }
+        return false;
+    }
+};
+
 const Entry = struct {
     line: usize,
     column: usize,
     kind: Kind,
 
     const Kind = union(enum) {
-        value: ?[]const u8,
+        value: ?Message,
         scope: *Scope,
     };
 };
@@ -222,29 +241,20 @@ const Generator = struct {
         depth: usize,
     ) Allocator.Error!?Entry.Kind {
         switch (ast.nodeTag(node)) {
-            .string_literal => {
-                const token = ast.nodeMainToken(node);
-                const value = std.zig.string_literal.parseAlloc(g.arena, ast.tokenSlice(token)) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    error.InvalidLiteral => {
-                        _ = try g.fail(ast, source, token, "invalid string literal", .{});
-                        return null;
-                    },
-                };
-                return .{ .value = value };
-            },
-            .multiline_string_literal => {
-                const first, const last = ast.nodeData(node).token_and_token;
-                var value: std.ArrayList(u8) = .empty;
-                var token = first;
-                while (token <= last) : (token += 1) {
-                    if (token != first) try value.append(g.arena, '\n');
-                    try value.appendSlice(g.arena, std.mem.trimEnd(u8, ast.tokenSlice(token)[2..], "\r\n"));
-                }
-                return .{ .value = value.items };
+            .string_literal, .multiline_string_literal => {
+                const value = try g.parseString(ast, source, node) orelse return null;
+                return .{ .value = .text(value) };
             },
             .identifier => {
-                if (std.mem.eql(u8, ast.tokenSlice(ast.nodeMainToken(node)), "null")) return .{ .value = null };
+                if (isNull(ast, node)) return .{ .value = null };
+            },
+            .struct_init_dot,
+            .struct_init_dot_comma,
+            .struct_init_dot_two,
+            .struct_init_dot_two_comma,
+            => {
+                const message = try g.parsePlural(ast, source, node) orelse return null;
+                return .{ .value = message };
             },
             .container_decl,
             .container_decl_trailing,
@@ -265,8 +275,82 @@ const Generator = struct {
             },
             else => {},
         }
-        _ = try g.fail(ast, source, ast.firstToken(node), "value must be a string literal, `null` or `struct {{ ... }}`", .{});
+        _ = try g.fail(ast, source, ast.firstToken(node), "value must be a string literal, `null`, plural forms `.{{ .one = ..., .other = ... }}` or `struct {{ ... }}`", .{});
         return null;
+    }
+
+    fn parseString(g: *Generator, ast: *const Ast, source: *const Source, node: Ast.Node.Index) Allocator.Error!?[]const u8 {
+        switch (ast.nodeTag(node)) {
+            .string_literal => {
+                const token = ast.nodeMainToken(node);
+                return std.zig.string_literal.parseAlloc(g.arena, ast.tokenSlice(token)) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.InvalidLiteral => {
+                        _ = try g.fail(ast, source, token, "invalid string literal", .{});
+                        return null;
+                    },
+                };
+            },
+            .multiline_string_literal => {
+                const first, const last = ast.nodeData(node).token_and_token;
+                var value: std.ArrayList(u8) = .empty;
+                var token = first;
+                while (token <= last) : (token += 1) {
+                    if (token != first) try value.append(g.arena, '\n');
+                    try value.appendSlice(g.arena, std.mem.trimEnd(u8, ast.tokenSlice(token)[2..], "\r\n"));
+                }
+                return value.items;
+            },
+            else => unreachable,
+        }
+    }
+
+    fn parsePlural(g: *Generator, ast: *const Ast, source: *const Source, node: Ast.Node.Index) Allocator.Error!?Message {
+        var buffer: [2]Ast.Node.Index = undefined;
+        const init = ast.fullStructInit(&buffer, node).?;
+        var forms: std.EnumArray(plural.Category, ?[]const u8) = .initFill(null);
+        var seen: plural.CategorySet = .empty;
+        var ok = true;
+        for (init.ast.fields) |field| {
+            const name_token = ast.firstToken(field) - 2;
+            const name = try g.identifierName(ast, source, name_token) orelse {
+                ok = false;
+                continue;
+            };
+            const category = std.meta.stringToEnum(plural.Category, name) orelse {
+                _ = try g.fail(ast, source, name_token, "'{s}' is not a plural category, expected zero, one, two, few, many or other", .{name});
+                ok = false;
+                continue;
+            };
+            if (seen.contains(category)) {
+                _ = try g.fail(ast, source, name_token, "duplicate plural form '{s}'", .{name});
+                ok = false;
+                continue;
+            }
+            seen.insert(category);
+            switch (ast.nodeTag(field)) {
+                .string_literal, .multiline_string_literal => {
+                    forms.set(category, try g.parseString(ast, source, field) orelse {
+                        ok = false;
+                        continue;
+                    });
+                },
+                .identifier => if (!isNull(ast, field)) {
+                    _ = try g.fail(ast, source, ast.firstToken(field), "plural form must be a string literal or `null`", .{});
+                    ok = false;
+                },
+                else => {
+                    _ = try g.fail(ast, source, ast.firstToken(field), "plural form must be a string literal or `null`", .{});
+                    ok = false;
+                },
+            }
+        }
+        if (!ok) return null;
+        if (forms.get(.other) == null) {
+            _ = try g.fail(ast, source, ast.firstToken(node), "plural forms must include a string for `.other`", .{});
+            return null;
+        }
+        return .{ .forms = forms, .plural = true };
     }
 
     fn joinKey(g: *Generator, prefix: []const u8, name: []const u8) Allocator.Error![]const u8 {
@@ -336,30 +420,64 @@ const Generator = struct {
         }
     }
 
-    /// Warns about translations that do not use a placeholder another language uses,
-    /// which usually means a typo or a forgotten placeholder.
     fn checkPlaceholders(g: *Generator, sources: []const Source, roots: []const *Scope, keys: []const Key) Allocator.Error!void {
         const Used = struct { name: []const u8, path: []const u8 };
         for (keys) |key| {
             var used: std.ArrayList(Used) = .empty;
             for (sources, roots) |source, root| {
-                const text = lookup(root, key.segments) orelse continue;
-                var i: usize = 0;
-                while (placeholder.next(text, i)) |p| : (i = p.end) {
-                    for (used.items) |u| {
-                        if (std.mem.eql(u8, u.name, p.name)) break;
-                    } else try used.append(g.arena, .{ .name = p.name, .path = source.path });
+                const message = lookup(root, key.segments) orelse continue;
+                for (message.forms.values) |form| {
+                    const text = form orelse continue;
+                    var i: usize = 0;
+                    while (placeholder.next(text, i)) |p| : (i = p.end) {
+                        for (used.items) |u| {
+                            if (std.mem.eql(u8, u.name, p.name)) break;
+                        } else try used.append(g.arena, .{ .name = p.name, .path = source.path });
+                    }
                 }
             }
             if (used.items.len == 0) continue;
 
             for (sources, roots) |source, root| {
                 const entry = lookupEntry(root, key.segments) orelse continue;
-                const text = entry.kind.value orelse continue;
+                const message = entry.kind.value orelse continue;
                 for (used.items) |u| {
-                    if (placeholder.contains(text, u.name)) continue;
+                    if (message.usesPlaceholder(u.name)) continue;
                     try g.report(.warning, source.path, entry.line, entry.column, "'{s}' does not use placeholder '{{{s}}}' used in {s}", .{ key.name, u.name, u.path });
                 }
+            }
+        }
+    }
+
+    fn checkPluralForms(g: *Generator, sources: []const Source, roots: []const *Scope, keys: []const Key) Allocator.Error!void {
+        var any_plural = false;
+        for (keys) |key| {
+            const is_plural = for (roots) |root| {
+                const message = lookup(root, key.segments) orelse continue;
+                if (message.plural) break true;
+            } else false;
+            if (!is_plural) continue;
+            any_plural = true;
+
+            for (sources, roots) |source, root| {
+                const rule = plural.ruleFor(source.language) orelse continue;
+                const entry = lookupEntry(root, key.segments) orelse continue;
+                const message = entry.kind.value orelse continue;
+                for (std.enums.values(plural.Category)) |category| {
+                    if (category == .other) continue;
+                    const has_form = message.forms.get(category) != null;
+                    if (!has_form and rule.integerCategories().contains(category)) {
+                        try g.report(.warning, source.path, entry.line, entry.column, "'{s}' has no '{t}' form, used for counts such as {d}", .{ key.name, category, firstCount(rule, category) });
+                    } else if (has_form and !rule.categories().contains(category)) {
+                        try g.report(.warning, source.path, entry.line, entry.column, "'{s}' has a '{t}' form, which {s} never uses", .{ key.name, category, source.language });
+                    }
+                }
+            }
+        }
+        if (!any_plural) return;
+        for (sources) |source| {
+            if (plural.ruleFor(source.language) == null) {
+                try g.report(.warning, source.path, 0, 0, "no plural rules for '{s}', only `.other` forms will be used", .{source.language});
             }
         }
     }
@@ -374,22 +492,32 @@ const Generator = struct {
         for (keys) |key| {
             try out.print(g.arena, "    {f},\n", .{std.zig.fmtId(key.name)});
         }
-        try out.appendSlice(g.arena, "};\n\n/// Every key as a nested declaration, e.g. `keys.home.title`.\npub const keys = struct {\n");
+        try out.appendSlice(g.arena, "};\n\npub const keys = struct {\n");
         try g.renderKeys(&out, keys, 0);
         try out.appendSlice(g.arena, "};\n\npub const Translator = localizig.Translator(Language, Key, &table);\n\npub const table: localizig.Table(Language, Key) = .init(.{\n");
         for (sources, roots) |source, root| {
             try out.print(g.arena, "    .{f} = .init(.{{\n", .{std.zig.fmtId(source.language)});
             for (keys) |key| {
                 try out.print(g.arena, "        .{f} = ", .{std.zig.fmtId(key.name)});
-                if (lookup(root, key.segments)) |value| {
-                    try out.print(g.arena, "\"{f}\",\n", .{std.zig.fmtString(value)});
+                if (lookup(root, key.segments)) |message| {
+                    if (message.plural) {
+                        try out.appendSlice(g.arena, ".{");
+                        for (std.enums.values(plural.Category)) |category| {
+                            const form = message.forms.get(category) orelse continue;
+                            try out.print(g.arena, " .{t} = \"{f}\",", .{ category, std.zig.fmtString(form) });
+                        }
+                        out.items.len -= 1;
+                        try out.appendSlice(g.arena, " },\n");
+                    } else {
+                        try out.print(g.arena, ".text(\"{f}\"),\n", .{std.zig.fmtString(message.forms.get(.other).?)});
+                    }
                 } else {
                     try out.appendSlice(g.arena, "null,\n");
                 }
             }
             try out.appendSlice(g.arena, "    }),\n");
         }
-        try out.appendSlice(g.arena, "});\n\n// Keys cannot contain '.', so this name never collides with a declaration in `keys`.\nconst @\"localizig.Key\" = Key;\n");
+        try out.appendSlice(g.arena, "});\n\nconst @\"localizig.Key\" = Key;\n");
         return out.items;
     }
 
@@ -521,12 +649,21 @@ fn create(arena: Allocator, comptime T: type) Allocator.Error!*T {
     return ptr;
 }
 
-fn lookup(root: *const Scope, segments: []const []const u8) ?[]const u8 {
+fn isNull(ast: *const Ast, node: Ast.Node.Index) bool {
+    return ast.nodeTag(node) == .identifier and std.mem.eql(u8, ast.tokenSlice(ast.nodeMainToken(node)), "null");
+}
+
+fn firstCount(rule: plural.Rule, category: plural.Category) u64 {
+    var n: u64 = 0;
+    while (rule.category(n) != category) n += if (n < 1000) 1 else 1000;
+    return n;
+}
+
+fn lookup(root: *const Scope, segments: []const []const u8) ?Message {
     const entry = lookupEntry(root, segments) orelse return null;
     return entry.kind.value;
 }
 
-/// Returns the entry of the value at `segments`, or null if it is missing or a namespace.
 fn lookupEntry(root: *const Scope, segments: []const []const u8) ?Entry {
     var scope = root;
     for (segments, 0..) |segment, index| {
@@ -592,6 +729,7 @@ fn generateInner(g: *Generator, sources: []const Source, updates: []?[:0]const u
     try g.collectKeys(&shape, "", &.{}, &keys);
 
     try g.checkPlaceholders(sources, roots, keys.items);
+    try g.checkPluralForms(sources, roots, keys.items);
     const output = try g.render(sources, roots, keys.items);
 
     for (sources, roots, updates) |*source, root, *update| {
@@ -714,7 +852,6 @@ pub fn main(init: std.process.Init) !void {
     defer result.deinit();
 
     for (result.diagnostics) |diagnostic| {
-        // The build system runs --output on every change; only errors are worth its output.
         if (mode == .output and diagnostic.severity != .@"error") continue;
         if (diagnostic.line == 0) {
             std.debug.print("{s}: {t}: {s}\n", .{ if (diagnostic.path.len > 0) diagnostic.path else dir, diagnostic.severity, diagnostic.message });
@@ -814,7 +951,6 @@ test "generates languages, keys and table from all files" {
         \\    @"home.title",
         \\};
         \\
-        \\/// Every key as a nested declaration, e.g. `keys.home.title`.
         \\pub const keys = struct {
         \\    pub const greeting: @"localizig.Key" = .greeting;
         \\    pub const home = struct {
@@ -826,16 +962,15 @@ test "generates languages, keys and table from all files" {
         \\
         \\pub const table: localizig.Table(Language, Key) = .init(.{
         \\    .en = .init(.{
-        \\        .greeting = "Hello",
-        \\        .@"home.title" = "Home",
+        \\        .greeting = .text("Hello"),
+        \\        .@"home.title" = .text("Home"),
         \\    }),
         \\    .@"pt-BR" = .init(.{
-        \\        .greeting = "Olá",
-        \\        .@"home.title" = "Início",
+        \\        .greeting = .text("Olá"),
+        \\        .@"home.title" = .text("Início"),
         \\    }),
         \\});
         \\
-        \\// Keys cannot contain '.', so this name never collides with a declaration in `keys`.
         \\const @"localizig.Key" = Key;
         \\
     , result.output.?);
@@ -853,8 +988,8 @@ test "keys are the sorted union of all files" {
     try testing.expect(!result.hasErrors());
     const output = result.output.?;
     try testing.expect(std.mem.indexOf(u8, output, "pub const Key = enum {\n    a,\n    b,\n    c,\n};") != null);
-    try testing.expect(std.mem.indexOf(u8, output, ".en = .init(.{\n        .a = \"A\",\n        .b = \"B\",\n        .c = null,\n") != null);
-    try testing.expect(std.mem.indexOf(u8, output, ".es = .init(.{\n        .a = null,\n        .b = null,\n        .c = \"C\",\n") != null);
+    try testing.expect(std.mem.indexOf(u8, output, ".en = .init(.{\n        .a = .text(\"A\"),\n        .b = .text(\"B\"),\n        .c = null,\n") != null);
+    try testing.expect(std.mem.indexOf(u8, output, ".es = .init(.{\n        .a = null,\n        .b = null,\n        .c = .text(\"C\"),\n") != null);
 }
 
 test "missing keys are added as null" {
@@ -955,10 +1090,10 @@ test "values support escapes, multiline strings and quoted names" {
 
     try testing.expect(!result.hasErrors());
     const output = result.output.?;
-    try testing.expect(std.mem.indexOf(u8, output, ".quote = \"say \\\"hi\\\"\\n\",") != null);
-    try testing.expect(std.mem.indexOf(u8, output, ".poem = \"roses\\nviolets\",") != null);
-    try testing.expect(std.mem.indexOf(u8, output, ".@\"type\" = \"Type\",") != null);
-    try testing.expect(std.mem.indexOf(u8, output, ".@\"with space\" = \"Space\",") != null);
+    try testing.expect(std.mem.indexOf(u8, output, ".quote = .text(\"say \\\"hi\\\"\\n\"),") != null);
+    try testing.expect(std.mem.indexOf(u8, output, ".poem = .text(\"roses\\nviolets\"),") != null);
+    try testing.expect(std.mem.indexOf(u8, output, ".@\"type\" = .text(\"Type\"),") != null);
+    try testing.expect(std.mem.indexOf(u8, output, ".@\"with space\" = .text(\"Space\"),") != null);
 }
 
 test "keys without any translation produce a warning" {
@@ -987,6 +1122,91 @@ test "placeholders missing from a language produce a warning" {
     try testing.expectEqual(2, result.diagnostics.len);
     try expectDiagnostic(result, .warning, "en.zig", 1, "'welcome' does not use placeholder '{nombre}' used in es.zig");
     try expectDiagnostic(result, .warning, "es.zig", 1, "'welcome' does not use placeholder '{name}' used in en.zig");
+}
+
+test "plural forms are rendered in category order" {
+    var result = try expectGenerate(&.{
+        .{ .language = "en", .path = "en.zig", .text =
+        \\pub const messages = .{
+        \\    .other = "{count} messages",
+        \\    .one =
+        \\    \\one
+        \\    \\message
+        \\    ,
+        \\};
+        \\pub const files = .{ .zero = null, .one = "1 file", .other = "{count} files" };
+        \\
+        },
+    });
+    defer result.deinit();
+
+    try testing.expectEqual(0, result.diagnostics.len);
+    const output = result.output.?;
+    try testing.expect(std.mem.indexOf(u8, output, ".messages = .{ .one = \"one\\nmessage\", .other = \"{count} messages\" },\n") != null);
+    try testing.expect(std.mem.indexOf(u8, output, ".files = .{ .one = \"1 file\", .other = \"{count} files\" },\n") != null);
+}
+
+test "invalid plural forms are errors" {
+    var result = try expectGenerate(&.{
+        .{ .language = "en", .path = "en.zig", .text =
+        \\pub const a = .{ .single = "x", .other = "y" };
+        \\pub const b = .{ .one = "x", .one = "y", .other = "z" };
+        \\pub const c = .{ .one = "x" };
+        \\pub const d = .{ .one = 1, .other = "y" };
+        \\pub const e = .{};
+        \\pub const f = .{ .one = "x", .other = null };
+        \\
+        },
+    });
+    defer result.deinit();
+
+    try testing.expectEqual(null, result.output);
+    try expectDiagnostic(result, .@"error", "en.zig", 1, "'single' is not a plural category, expected zero, one, two, few, many or other");
+    try expectDiagnostic(result, .@"error", "en.zig", 2, "duplicate plural form 'one'");
+    try expectDiagnostic(result, .@"error", "en.zig", 3, "plural forms must include a string for `.other`");
+    try expectDiagnostic(result, .@"error", "en.zig", 4, "plural form must be a string literal or `null`");
+    try expectDiagnostic(result, .@"error", "en.zig", 5, "plural forms must include a string for `.other`");
+    try expectDiagnostic(result, .@"error", "en.zig", 6, "plural forms must include a string for `.other`");
+}
+
+test "plural forms a language needs or never uses produce warnings" {
+    var result = try expectGenerate(&.{
+        .{ .language = "en", .path = "en.zig", .text = "pub const n = .{ .one = \"1\", .few = \"few\", .other = \"n\" };\n" },
+        .{ .language = "ru", .path = "ru.zig", .text = "pub const n = .{ .one = \"1\", .other = \"n\" };\n" },
+        .{ .language = "fr", .path = "fr.zig", .text = "pub const n = \"n\";\n" },
+        .{ .language = "ja", .path = "ja.zig", .text = "pub const n = \"n\";\n" },
+        .{ .language = "tlh", .path = "tlh.zig", .text = "pub const n = \"n\";\n" },
+    });
+    defer result.deinit();
+
+    try testing.expect(!result.hasErrors());
+    try expectDiagnostic(result, .warning, "en.zig", 1, "'n' has a 'few' form, which en never uses");
+    try expectDiagnostic(result, .warning, "ru.zig", 1, "'n' has no 'few' form, used for counts such as 2");
+    try expectDiagnostic(result, .warning, "ru.zig", 1, "'n' has no 'many' form, used for counts such as 0");
+    try expectDiagnostic(result, .warning, "fr.zig", 1, "'n' has no 'one' form, used for counts such as 0");
+    try expectDiagnostic(result, .warning, "fr.zig", 1, "'n' has no 'many' form, used for counts such as 1000000");
+    try expectDiagnostic(result, .warning, "tlh.zig", 0, "no plural rules for 'tlh', only `.other` forms will be used");
+    try testing.expectEqual(6, result.diagnostics.len);
+}
+
+test "languages without plural rules are only reported when a key is plural" {
+    var result = try expectGenerate(&.{
+        .{ .language = "tlh", .path = "tlh.zig", .text = "pub const n = \"n\";\n" },
+    });
+    defer result.deinit();
+
+    try testing.expectEqual(0, result.diagnostics.len);
+}
+
+test "placeholders are compared across plural forms" {
+    var result = try expectGenerate(&.{
+        .{ .language = "en", .path = "en.zig", .text = "pub const n = .{ .one = \"one item\", .other = \"{count} items\" };\n" },
+        .{ .language = "de", .path = "de.zig", .text = "pub const n = .{ .one = \"ein {cosa}\", .other = \"{count} cosas\" };\n" },
+    });
+    defer result.deinit();
+
+    try testing.expectEqual(1, result.diagnostics.len);
+    try expectDiagnostic(result, .warning, "en.zig", 1, "'n' does not use placeholder '{cosa}' used in de.zig");
 }
 
 test "value and namespace conflicts are errors" {
@@ -1021,13 +1241,14 @@ test "invalid declarations are errors" {
 
     try testing.expectEqual(null, result.output);
     const declaration = "only `pub const name = value;` declarations are allowed";
+    const value_kind = "value must be a string literal, `null`, plural forms `.{ .one = ..., .other = ... }` or `struct { ... }`";
     try expectDiagnostic(result, .@"error", "en.zig", 1, declaration);
     try expectDiagnostic(result, .@"error", "en.zig", 2, declaration);
     try expectDiagnostic(result, .@"error", "en.zig", 3, declaration);
-    try expectDiagnostic(result, .@"error", "en.zig", 4, "value must be a string literal, `null` or `struct { ... }`");
+    try expectDiagnostic(result, .@"error", "en.zig", 4, value_kind);
     try expectDiagnostic(result, .@"error", "en.zig", 5, "key 'a.b' cannot contain '.', use a nested struct instead");
     try expectDiagnostic(result, .@"error", "en.zig", 7, "duplicate key 'dup'");
-    try expectDiagnostic(result, .@"error", "en.zig", 8, "value must be a string literal, `null` or `struct { ... }`");
+    try expectDiagnostic(result, .@"error", "en.zig", 8, value_kind);
     try expectDiagnostic(result, .@"error", "en.zig", 9, declaration);
 }
 

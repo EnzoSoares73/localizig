@@ -1,18 +1,37 @@
 const std = @import("std");
 const placeholder = @import("placeholder.zig");
 
-/// The translations of every key in every language. `null` marks a missing translation.
+pub const plural = @import("plural.zig");
+
+pub const Message = struct {
+    zero: ?[]const u8 = null,
+    one: ?[]const u8 = null,
+    two: ?[]const u8 = null,
+    few: ?[]const u8 = null,
+    many: ?[]const u8 = null,
+    other: []const u8,
+
+    pub fn text(value: []const u8) Message {
+        return .{ .other = value };
+    }
+
+    pub fn form(message: Message, category: plural.Category) []const u8 {
+        return switch (category) {
+            .other => message.other,
+            inline else => |c| @field(message, @tagName(c)) orelse message.other,
+        };
+    }
+
+    pub fn isPlural(message: Message) bool {
+        return message.zero != null or message.one != null or message.two != null or
+            message.few != null or message.many != null;
+    }
+};
+
 pub fn Table(comptime Language: type, comptime Key: type) type {
-    return std.EnumArray(Language, std.EnumArray(Key, ?[]const u8));
+    return std.EnumArray(Language, std.EnumArray(Key, ?Message));
 }
 
-/// A translator bound at compile time to `table`. It is two words, never allocates and
-/// needs no `deinit`, so it can be freely copied:
-///
-///     const l: Translator = .{ .language = .en };
-///     l.t(.greeting);
-///     l.in(.@"pt-BR").t(.greeting);
-///     std.debug.print("{f}\n", .{l.fmt(.welcome, .{ .name = "Ana" })});
 pub fn Translator(comptime Language: type, comptime Key: type, comptime table: *const Table(Language, Key)) type {
     if (@typeInfo(Language) != .@"enum") {
         @compileError("Translator expects Language to be an enum type, found " ++ @typeName(Language));
@@ -26,47 +45,66 @@ pub fn Translator(comptime Language: type, comptime Key: type, comptime table: *
 
         pub const Table = localizig.Table(Language, Key);
 
-        /// A table with no translations, useful as a starting point for an overlay.
-        pub const empty_table: Self.Table = .initFill(.initFill(null));
+        pub const plural_rules: std.EnumArray(Language, plural.Rule) = blk: {
+            @setEvalBranchQuota(100_000 * std.meta.tags(Language).len);
+            var rules: std.EnumArray(Language, plural.Rule) = undefined;
+            for (std.meta.tags(Language)) |language| {
+                rules.set(language, plural.ruleFor(@tagName(language)) orelse .other);
+            }
+            break :blk rules;
+        };
 
-        /// The language used by `t` and `get`.
+        pub const Overlay = struct {
+            messages: Self.Table = .initFill(.initFill(null)),
+
+            pub const empty: Overlay = .{};
+
+            pub fn set(overlay: *Overlay, language: Language, key: Key, value: []const u8) void {
+                overlay.messages.getPtr(language).set(key, .text(value));
+            }
+
+            pub fn setPlural(overlay: *Overlay, language: Language, key: Key, value: Message) void {
+                overlay.messages.getPtr(language).set(key, value);
+            }
+
+            pub fn remove(overlay: *Overlay, language: Language, key: Key) void {
+                overlay.messages.getPtr(language).set(key, null);
+            }
+
+            pub fn get(overlay: *const Overlay, language: Language, key: Key) ?Message {
+                return overlay.messages.getPtrConst(language).get(key);
+            }
+        };
+
         language: Language,
-        /// Optional caller-owned table checked before the generated one. Non-null entries
-        /// take precedence; null entries fall through. The overlay and every string in it
-        /// must outlive the translator, and changes made to it are seen immediately.
-        overlay: ?*const Self.Table = null,
+        overlay: ?*const Overlay = null,
 
-        /// Returns a copy of this translator that uses `language`.
         pub fn in(self: Self, language: Language) Self {
             var copy = self;
             copy.language = language;
             return copy;
         }
 
-        /// Returns the translation of `key`, or null if it has none.
-        pub fn get(self: Self, key: Key) ?[]const u8 {
+        pub fn message(self: Self, key: Key) ?Message {
             if (self.overlay) |overlay| {
-                if (overlay.getPtrConst(self.language).get(key)) |value| return value;
+                if (overlay.get(self.language, key)) |value| return value;
             }
             return table.getPtrConst(self.language).get(key);
         }
 
-        /// Returns the translation of `key`, or the key name if it has none.
+        pub fn get(self: Self, key: Key) ?[]const u8 {
+            const value = self.message(key) orelse return null;
+            return value.other;
+        }
+
         pub fn t(self: Self, key: Key) []const u8 {
             return self.get(key) orelse @tagName(key);
         }
 
-        /// Returns a formatter that writes the translation of `key` with every `{name}`
-        /// placeholder replaced by the field `name` of `args`. Print it with `{f}`:
-        ///
-        ///     std.debug.print("{f}\n", .{l.fmt(.welcome, .{ .name = "Ana", .count = 3 })});
-        ///     const text = try std.fmt.allocPrint(gpa, "{f}", .{l.fmt(.welcome, args)});
-        ///
-        /// `args` must be a struct with exactly the placeholders used by `key` in any
-        /// language; a missing or unknown field is a compile error. Strings are written as
-        /// text, numbers in decimal, enums by tag name and types with a `format` method
-        /// through it. Placeholders in overlay strings that have no matching field are
-        /// written unchanged.
+        pub fn pluralCategory(self: Self, count: u64) plural.Category {
+            return plural_rules.get(self.language).category(count);
+        }
+
         pub fn fmt(self: Self, comptime key: Key, args: anytype) Formatted(key, @TypeOf(args)) {
             return .{ .translator = self, .args = args };
         }
@@ -78,44 +116,73 @@ pub fn Translator(comptime Language: type, comptime Key: type, comptime table: *
                 args: Args,
 
                 pub fn format(f: @This(), writer: *std.Io.Writer) std.Io.Writer.Error!void {
-                    try interpolate(writer, f.translator.t(key), f.args);
+                    const value = f.translator.message(key) orelse return writer.writeAll(@tagName(key));
+                    const category: plural.Category = if (@hasField(Args, "count"))
+                        f.translator.pluralCategory(pluralCount(f.args.count))
+                    else
+                        .other;
+                    try interpolate(writer, value.form(category), f.args);
                 }
             };
         }
 
+        fn isPluralKey(comptime key: Key) bool {
+            for (std.meta.tags(Language)) |language| {
+                const value = table.getPtrConst(language).get(key) orelse continue;
+                if (value.isPlural()) return true;
+            }
+            return false;
+        }
+
+        fn usesPlaceholder(comptime key: Key, comptime name: []const u8) bool {
+            for (std.meta.tags(Language)) |language| {
+                const value = table.getPtrConst(language).get(key) orelse continue;
+                for (std.enums.values(plural.Category)) |category| {
+                    if (placeholder.contains(value.form(category), name)) return true;
+                }
+            }
+            return false;
+        }
+
         fn checkArgs(comptime key: Key, comptime Args: type) void {
             const info = @typeInfo(Args);
-            // `.{}` is an empty tuple; accept it for keys without placeholders.
             if (info != .@"struct" or (info.@"struct".is_tuple and info.@"struct".field_names.len > 0)) {
                 @compileError("fmt expects args to be a struct such as .{ .name = value }, found " ++ @typeName(Args));
             }
             const field_names = info.@"struct".field_names;
-            @setEvalBranchQuota(10_000 + 1_000 * field_names.len * std.meta.tags(Language).len);
+            @setEvalBranchQuota(20_000 + 5_000 * (field_names.len + 1) * std.meta.tags(Language).len);
             const key_name = @tagName(key);
+            const is_plural = isPluralKey(key);
+
+            if (is_plural and !@hasField(Args, "count")) {
+                @compileError("key '" ++ key_name ++ "' has plural forms, so fmt needs a 'count' argument");
+            }
+            if (@hasField(Args, "count") and is_plural) {
+                switch (@typeInfo(@FieldType(Args, "count"))) {
+                    .int, .comptime_int => {},
+                    else => @compileError("'count' must be an integer to select a plural form of key '" ++ key_name ++ "', found " ++ @typeName(@FieldType(Args, "count"))),
+                }
+            }
             for (std.meta.tags(Language)) |language| {
-                const text = table.getPtrConst(language).get(key) orelse continue;
-                var i: usize = 0;
-                while (placeholder.next(text, i)) |p| : (i = p.end) {
-                    if (!@hasField(Args, p.name)) {
-                        @compileError("missing argument '" ++ p.name ++ "' for key '" ++ key_name ++ "' (used in " ++ @tagName(language) ++ ")");
+                const value = table.getPtrConst(language).get(key) orelse continue;
+                for (std.enums.values(plural.Category)) |category| {
+                    const text = value.form(category);
+                    var i: usize = 0;
+                    while (placeholder.next(text, i)) |p| : (i = p.end) {
+                        if (!@hasField(Args, p.name)) {
+                            @compileError("missing argument '" ++ p.name ++ "' for key '" ++ key_name ++ "' (used in " ++ @tagName(language) ++ ")");
+                        }
                     }
                 }
             }
             for (field_names) |field_name| {
-                const used = for (std.meta.tags(Language)) |language| {
-                    const text = table.getPtrConst(language).get(key) orelse continue;
-                    if (placeholder.contains(text, field_name)) break true;
-                } else false;
-                if (!used) {
+                if (is_plural and std.mem.eql(u8, field_name, "count")) continue;
+                if (!usesPlaceholder(key, field_name)) {
                     @compileError("key '" ++ key_name ++ "' has no placeholder '{" ++ field_name ++ "}' in any language");
                 }
             }
         }
 
-        /// Finds the language matching a tag such as `pt-BR`, `pt_br`, `pt_BR.UTF-8` or `pt`.
-        /// Comparison ignores case and treats `_` as `-`. When there is no exact match, a
-        /// language with the same primary subtag is returned, so `pt` and `pt-PT` both
-        /// match `pt-BR` if that is the only Portuguese language.
         pub fn parseLanguage(tag: []const u8) ?Language {
             return localizig.parseLanguage(Language, tag);
         }
@@ -123,6 +190,14 @@ pub fn Translator(comptime Language: type, comptime Key: type, comptime table: *
 }
 
 const localizig = @This();
+
+fn pluralCount(count: anytype) u64 {
+    return switch (@typeInfo(@TypeOf(count))) {
+        .comptime_int => @abs(count),
+        .int => std.math.cast(u64, @abs(count)) orelse std.math.maxInt(u64),
+        else => @compileError("count must be an integer, found " ++ @typeName(@TypeOf(count))),
+    };
+}
 
 fn interpolate(writer: *std.Io.Writer, text: []const u8, args: anytype) std.Io.Writer.Error!void {
     const field_names = @typeInfo(@TypeOf(args)).@"struct".field_names;
@@ -211,11 +286,25 @@ fn normalize(c: u8) u8 {
 const testing = std.testing;
 
 const TestLanguage = enum { en, @"pt-BR", es };
-const TestKey = enum { greeting, farewell, @"home.title", welcome, items };
+const TestKey = enum { greeting, farewell, @"home.title", welcome, items, messages };
 
 const test_table: Table(TestLanguage, TestKey) = .init(.{
-    .en = .init(.{ .greeting = "Hello", .farewell = "Goodbye", .@"home.title" = "Home", .welcome = "Welcome, {name}!", .items = "{count} items in {place}" }),
-    .@"pt-BR" = .init(.{ .greeting = "Olá", .farewell = null, .@"home.title" = "Início", .welcome = "Bem-vindo, {name}!", .items = "{count} itens" }),
+    .en = .init(.{
+        .greeting = .text("Hello"),
+        .farewell = .text("Goodbye"),
+        .@"home.title" = .text("Home"),
+        .welcome = .text("Welcome, {name}!"),
+        .items = .text("{count} items in {place}"),
+        .messages = .{ .one = "{name}, you have one message.", .other = "{name}, you have {count} messages." },
+    }),
+    .@"pt-BR" = .init(.{
+        .greeting = .text("Olá"),
+        .farewell = null,
+        .@"home.title" = .text("Início"),
+        .welcome = .text("Bem-vindo, {name}!"),
+        .items = .text("{count} itens"),
+        .messages = .{ .one = "{name}, você tem {count} mensagem.", .other = "{name}, você tem {count} mensagens." },
+    }),
     .es = .initFill(null),
 });
 
@@ -253,20 +342,20 @@ test "get returns null when the translation is missing" {
 }
 
 test "overlay takes precedence over the table" {
-    var overlay = TestTranslator.empty_table;
-    overlay.getPtr(.en).set(.greeting, "Hi");
-    overlay.getPtr(.@"pt-BR").set(.farewell, "Tchau");
+    var overlay: TestTranslator.Overlay = .empty;
+    overlay.set(.en, .greeting, "Hi");
+    overlay.set(.@"pt-BR", .farewell, "Tchau");
 
     const l: TestTranslator = .{ .language = .en, .overlay = &overlay };
 
     try testing.expectEqualStrings("Hi", l.t(.greeting));
     try testing.expectEqualStrings("Tchau", l.in(.@"pt-BR").t(.farewell));
-    try testing.expectEqualStrings("Hello", test_table.get(.en).get(.greeting).?);
+    try testing.expectEqualStrings("Hello", test_table.get(.en).get(.greeting).?.other);
 }
 
 test "null overlay entries fall through to the table" {
-    var overlay = TestTranslator.empty_table;
-    overlay.getPtr(.en).set(.greeting, "Hi");
+    var overlay: TestTranslator.Overlay = .empty;
+    overlay.set(.en, .greeting, "Hi");
 
     const l: TestTranslator = .{ .language = .en, .overlay = &overlay };
 
@@ -275,11 +364,11 @@ test "null overlay entries fall through to the table" {
 }
 
 test "overlay changes are visible without reinitializing" {
-    var overlay = TestTranslator.empty_table;
+    var overlay: TestTranslator.Overlay = .empty;
     const l: TestTranslator = .{ .language = .en, .overlay = &overlay };
 
     try testing.expectEqualStrings("Hello", l.t(.greeting));
-    overlay.getPtr(.en).set(.greeting, "Hey");
+    overlay.set(.en, .greeting, "Hey");
     try testing.expectEqualStrings("Hey", l.t(.greeting));
 }
 
@@ -359,8 +448,8 @@ test "fmt without placeholders and for missing translations" {
 }
 
 test "fmt leaves unknown placeholders and other braces in overlays unchanged" {
-    var overlay = TestTranslator.empty_table;
-    overlay.getPtr(.en).set(.welcome, "{greeting} {name}, {} {1} { name }");
+    var overlay: TestTranslator.Overlay = .empty;
+    overlay.set(.en, .welcome, "{greeting} {name}, {} {1} { name }");
     const l: TestTranslator = .{ .language = .en, .overlay = &overlay };
 
     try expectFmt("{greeting} Ana, {} {1} { name }", l.fmt(.welcome, .{ .name = "Ana" }));
@@ -372,4 +461,61 @@ test "fmt works with allocPrint" {
     defer testing.allocator.free(text);
 
     try testing.expectEqualStrings("Welcome, Ana!", text);
+}
+
+test "fmt selects the plural form from count" {
+    const en: TestTranslator = .{ .language = .en };
+    const pt = en.in(.@"pt-BR");
+
+    try expectFmt("Ana, you have one message.", en.fmt(.messages, .{ .name = "Ana", .count = 1 }));
+    try expectFmt("Ana, you have 0 messages.", en.fmt(.messages, .{ .name = "Ana", .count = 0 }));
+    try expectFmt("Ana, you have 2 messages.", en.fmt(.messages, .{ .name = "Ana", .count = 2 }));
+    try expectFmt("Ana, você tem 0 mensagem.", pt.fmt(.messages, .{ .name = "Ana", .count = 0 }));
+    try expectFmt("Ana, você tem 1 mensagem.", pt.fmt(.messages, .{ .name = "Ana", .count = 1 }));
+    try expectFmt("Ana, você tem 2 mensagens.", pt.fmt(.messages, .{ .name = "Ana", .count = 2 }));
+}
+
+test "fmt accepts any integer type for count, using its absolute value" {
+    const l: TestTranslator = .{ .language = .en };
+
+    try expectFmt("Ana, you have one message.", l.fmt(.messages, .{ .name = "Ana", .count = @as(u8, 1) }));
+    try expectFmt("Ana, you have one message.", l.fmt(.messages, .{ .name = "Ana", .count = @as(i64, -1) }));
+    try expectFmt("Ana, you have 1000 messages.", l.fmt(.messages, .{ .name = "Ana", .count = @as(u128, 1000) }));
+}
+
+test "t and get return the other form of plural keys" {
+    const l: TestTranslator = .{ .language = .en };
+
+    try testing.expectEqualStrings("{name}, you have {count} messages.", l.t(.messages));
+    try testing.expectEqualStrings("{name}, you have one message.", l.message(.messages).?.form(.one));
+}
+
+test "count selects the form of plural overlay messages" {
+    var overlay: TestTranslator.Overlay = .empty;
+    overlay.setPlural(.en, .items, .{ .one = "one item", .other = "{count} items" });
+    const l: TestTranslator = .{ .language = .en, .overlay = &overlay };
+
+    try expectFmt("one item", l.fmt(.items, .{ .count = 1, .place = "here" }));
+    try expectFmt("2 items", l.fmt(.items, .{ .count = 2, .place = "here" }));
+
+    overlay.remove(.en, .items);
+    try expectFmt("1 items in here", l.fmt(.items, .{ .count = 1, .place = "here" }));
+}
+
+test "plural rules come from the language tags" {
+    try testing.expectEqual(.one, TestTranslator.plural_rules.get(.en));
+    try testing.expectEqual(.zero_one_million, TestTranslator.plural_rules.get(.@"pt-BR"));
+    try testing.expectEqual(.one_million, TestTranslator.plural_rules.get(.es));
+
+    const es: TestTranslator = .{ .language = .es };
+    try testing.expectEqual(.many, es.pluralCategory(1_000_000));
+}
+
+test "Message.form falls back to other" {
+    const message: Message = .{ .one = "one", .other = "other" };
+
+    try testing.expectEqualStrings("one", message.form(.one));
+    try testing.expectEqualStrings("other", message.form(.few));
+    try testing.expect(message.isPlural());
+    try testing.expect(!Message.text("x").isPlural());
 }

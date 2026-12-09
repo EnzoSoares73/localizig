@@ -32,3 +32,12 @@ test "generated translator interpolates placeholders" {
 
     try expectEqualStrings("Bem-vindo, Ana! Você tem 2 novas mensagens.", text);
 }
+
+test "generated translator selects plural forms" {
+    const l: i18n.Translator = .{ .language = .en };
+    var buffer: [128]u8 = undefined;
+
+    try expectEqualStrings("Welcome, Ana! You have one new message.", try std.fmt.bufPrint(&buffer, "{f}", .{l.fmt(.welcome, .{ .name = "Ana", .count = 1 })}));
+    try expectEqualStrings("Bem-vindo, Ana! Você tem 0 nova mensagem.", try std.fmt.bufPrint(&buffer, "{f}", .{l.in(.@"pt-BR").fmt(.welcome, .{ .name = "Ana", .count = 0 })}));
+    try expectEqualStrings("Bem-vindo, Ana! Você tem 1000000 de novas mensagens.", try std.fmt.bufPrint(&buffer, "{f}", .{l.in(.@"pt-BR").fmt(.welcome, .{ .name = "Ana", .count = 1_000_000 })}));
+}

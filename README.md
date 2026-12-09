@@ -112,6 +112,42 @@ Strings are written as text, numbers in decimal, enums by tag name, and values w
 
 `zig build maketranslations` warns when a translation does not use a placeholder that another language uses for the same key.
 
+### Plurals
+
+A translation with plural forms is written as a struct literal whose fields are [CLDR plural categories](https://www.unicode.org/cldr/charts/latest/supplemental/language_plural_rules.html): `zero`, `one`, `two`, `few`, `many` and `other`. `other` is required and is used for any category without its own text.
+
+```zig
+// en.zig
+pub const messages = .{
+    .one = "You have one new message.",
+    .other = "You have {count} new messages.",
+};
+
+// ru.zig
+pub const messages = .{
+    .one = "У вас {count} новое сообщение.",
+    .few = "У вас {count} новых сообщения.",
+    .many = "У вас {count} новых сообщений.",
+    .other = "У вас {count} новых сообщения.",
+};
+
+// ja.zig: no plural forms, a plain string is enough
+pub const messages = "新着メッセージが{count}件あります。";
+```
+
+`fmt` selects the form from the `count` argument using the plural rules of the translator's language, then fills in the placeholders:
+
+```zig
+l.fmt(.messages, .{ .count = 1 }) // "You have one new message."
+l.fmt(.messages, .{ .count = 3 }) // "You have 3 new messages."
+```
+
+`count` is required for keys with plural forms in any language and must be an integer; negative counts use their absolute value. Decimal counts are not supported yet.
+`t` and `get` return the `other` form.
+
+The plural rule of a language is found from its file name, first by full tag (so `pt-PT` and `pt-BR` differ) and then by primary subtag.
+`zig build maketranslations` warns when a translation misses a form its language needs, has a form its language never uses, or is in a language without known plural rules (which then only uses `other`).
+
 ### Choosing a language
 
 To pick a language from the environment or an `Accept-Language` header, use `parseLanguage`.
@@ -123,13 +159,15 @@ const language = i18n.Translator.parseLanguage("pt_BR.UTF-8") orelse .en;
 
 ### Runtime overrides
 
-To override strings at runtime (for example from a file or a server), build an overlay table and point the translator at it.
-Non-null entries in the overlay take precedence over the generated table; `null` entries fall through to it.
+To override strings at runtime (for example from a file or a server), fill an `Overlay` and point the translator at it.
+Messages in the overlay take precedence over the generated ones, replacing all of their plural forms; keys without an override fall through.
 The overlay and its strings are owned by you and must outlive the translator. Changes to the overlay are seen immediately.
 
 ```zig
-var overlay = i18n.Translator.empty_table;
-overlay.getPtr(.en).set(.greeting, "Hi");
+var overlay: i18n.Translator.Overlay = .empty;
+overlay.set(.en, .greeting, "Hi");
+overlay.setPlural(.en, .messages, .{ .one = "1 message", .other = "{count} messages" });
+overlay.remove(.en, .greeting);
 
 const l: i18n.Translator = .{ .language = .en, .overlay = &overlay };
 ```

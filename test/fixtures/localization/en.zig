@@ -11,8 +11,10 @@ pub const menu = struct {
     };
 };
 
-// Names that also appear in the generated module.
 pub const Key = "Key";
 pub const Language = "Language";
 pub const localizig = "localizig";
-pub const welcome = "Welcome, {name}! You have {count} new messages.";
+pub const welcome = .{
+    .one = "Welcome, {name}! You have one new message.",
+    .other = "Welcome, {name}! You have {count} new messages.",
+};

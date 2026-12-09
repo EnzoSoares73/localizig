@@ -649,12 +649,15 @@ pub fn main(init: std.process.Init) !void {
     }
     if (result.hasErrors()) std.process.exit(1);
 
-    const output = result.output.?;
     const current = cwd.readFileAlloc(io, output_path, gpa, .unlimited) catch |err| switch (err) {
         error.FileNotFound => null,
         else => return err,
     };
     defer if (current) |bytes| gpa.free(bytes);
+    const output = if (current != null and std.mem.eql(u8, detectNewline(current.?), "\r\n"))
+        try std.mem.replaceOwned(u8, init.arena.allocator(), result.output.?, "\n", "\r\n")
+    else
+        result.output.?;
     const output_changed = if (current) |bytes| !std.mem.eql(u8, bytes, output) else true;
 
     if (check) {

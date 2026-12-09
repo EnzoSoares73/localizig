@@ -1,5 +1,28 @@
 const std = @import("std");
 
+pub const MakeTranslationsOptions = struct {
+    dependency_name: []const u8 = "localizig",
+    source_dir: []const u8 = "localization",
+    output: []const u8 = "src/translations.zig",
+};
+
+pub fn addMakeTranslations(b: *std.Build, options: MakeTranslationsOptions) *std.Build.Step {
+    const dep = b.dependency(options.dependency_name, .{
+        .target = b.graph.host,
+        .optimize = .ReleaseSafe,
+    });
+
+    const run = b.addRunArtifact(dep.artifact("maketranslations"));
+    run.setCwd(b.path("."));
+    run.has_side_effects = true;
+    run.addPassthruArgs();
+    run.addArgs(&.{ options.source_dir, options.output });
+
+    const step = b.step("maketranslations", "Generate translations from localization files and add missing keys (pass -- --check to only verify)");
+    step.dependOn(&run.step);
+    return step;
+}
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});

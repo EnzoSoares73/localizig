@@ -1,0 +1,17 @@
+.{
+    .name = .localizig_example,
+    .version = "0.0.0",
+    .fingerprint = 0x8d613c8df8c3af29,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .localizig = .{
+            .path = "../..",
+        },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "localization",
+    },
+}

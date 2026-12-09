@@ -12,11 +12,13 @@ pub fn Localizig(comptime Language: type, comptime Key: type) type {
     return struct {
         const Self = @This();
 
-        const Translations = std.EnumArray(Key, ?[]const u8);
+        pub const Translations = std.EnumArray(Key, ?[]const u8);
+        pub const Table = std.EnumArray(Language, Translations);
 
         allocator: Allocator,
         default_language: Language,
-        languages: std.EnumArray(Language, Translations),
+        static: ?*const Table,
+        languages: Table,
 
         pub const Options = struct {
             language: ?Language = null,
@@ -26,6 +28,16 @@ pub fn Localizig(comptime Language: type, comptime Key: type) type {
             return .{
                 .allocator = allocator,
                 .default_language = default_language,
+                .static = null,
+                .languages = .initFill(.initFill(null)),
+            };
+        }
+
+        pub fn initStatic(allocator: Allocator, default_language: Language, table: *const Table) Self {
+            return .{
+                .allocator = allocator,
+                .default_language = default_language,
+                .static = table,
                 .languages = .initFill(.initFill(null)),
             };
         }
@@ -47,7 +59,9 @@ pub fn Localizig(comptime Language: type, comptime Key: type) type {
         }
 
         pub fn get(self: *const Self, key: Key, language: Language) ?[]const u8 {
-            return self.languages.getPtrConst(language).get(key);
+            if (self.languages.getPtrConst(language).get(key)) |value| return value;
+            const table = self.static orelse return null;
+            return table.getPtrConst(language).get(key);
         }
 
         pub fn t(self: *const Self, key: Key, options: Options) []const u8 {
@@ -126,6 +140,54 @@ test "put copies the value" {
     @memset(&value, 'x');
 
     try testing.expectEqualStrings("Hello", l.t(.greeting, .{}));
+}
+
+const test_table: TestLocalizig.Table = .init(.{
+    .en = .init(.{ .greeting = "Hello", .farewell = "Goodbye", .@"home.title" = "Home" }),
+    .@"pt-BR" = .init(.{ .greeting = "Olá", .farewell = null, .@"home.title" = "Início" }),
+    .es = .initFill(null),
+});
+
+test "initStatic reads translations from the table" {
+    var l = TestLocalizig.initStatic(testing.allocator, .en, &test_table);
+    defer l.deinit();
+
+    try testing.expectEqualStrings("Hello", l.t(.greeting, .{}));
+    try testing.expectEqualStrings("Início", l.t(.@"home.title", .{ .language = .@"pt-BR" }));
+    try testing.expectEqualStrings("Olá", l.get(.greeting, .@"pt-BR").?);
+}
+
+test "initStatic falls back to the key name for null entries" {
+    var l = TestLocalizig.initStatic(testing.allocator, .@"pt-BR", &test_table);
+    defer l.deinit();
+
+    try testing.expectEqual(null, l.get(.farewell, .@"pt-BR"));
+    try testing.expectEqualStrings("farewell", l.t(.farewell, .{}));
+    try testing.expectEqualStrings("greeting", l.t(.greeting, .{ .language = .es }));
+}
+
+test "put overrides the static table" {
+    var l = TestLocalizig.initStatic(testing.allocator, .en, &test_table);
+    defer l.deinit();
+
+    try l.put(.en, .greeting, "Hi");
+    try l.put(.@"pt-BR", .farewell, "Tchau");
+
+    try testing.expectEqualStrings("Hi", l.t(.greeting, .{}));
+    try testing.expectEqualStrings("Tchau", l.t(.farewell, .{ .language = .@"pt-BR" }));
+    try testing.expectEqualStrings("Hello", test_table.get(.en).get(.greeting).?);
+}
+
+test "initStatic does not leak when allocation fails" {
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(allocator: Allocator) !void {
+            var l = TestLocalizig.initStatic(allocator, .en, &test_table);
+            defer l.deinit();
+
+            try l.put(.en, .greeting, "Hi");
+            try l.put(.es, .farewell, "Adiós");
+        }
+    }.run, .{});
 }
 
 test "put does not leak when allocation fails" {

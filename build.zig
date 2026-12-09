@@ -4,11 +4,26 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
-    _ = b.addModule("localizig", .{
+    const localizig = b.addModule("localizig", .{
         .root_source_file = b.path("src/Localizig.zig"),
         .target = target,
         .optimize = optimize,
     });
+
+    const maketranslations = b.addExecutable(.{
+        .name = "maketranslations",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/maketranslations.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    b.installArtifact(maketranslations);
+
+    const run_maketranslations = b.addRunArtifact(maketranslations);
+    run_maketranslations.addPassthruArgs();
+    const maketranslations_step = b.step("maketranslations", "Generate translations.zig from localization files");
+    maketranslations_step.dependOn(&run_maketranslations.step);
 
     const tests = b.addTest(.{
         .root_module = b.createModule(.{
@@ -18,8 +33,28 @@ pub fn build(b: *std.Build) void {
         }),
     });
 
-    const run_tests = b.addRunArtifact(tests);
+    const generate_fixture = b.addRunArtifact(maketranslations);
+    generate_fixture.addDirectoryArg(b.path("test/fixtures/localization"));
+    const fixture_translations = generate_fixture.addOutputFileArg("translations.zig");
+
+    const fixture_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/fixtures/translations_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{
+                    .name = "translations",
+                    .module = b.createModule(.{
+                        .root_source_file = fixture_translations,
+                        .imports = &.{.{ .name = "localizig", .module = localizig }},
+                    }),
+                },
+            },
+        }),
+    });
 
     const test_step = b.step("test", "Run tests");
-    test_step.dependOn(&run_tests.step);
+    test_step.dependOn(&b.addRunArtifact(tests).step);
+    test_step.dependOn(&b.addRunArtifact(fixture_tests).step);
 }
